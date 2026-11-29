@@ -13,12 +13,22 @@ const styles = {
   ledger: 'themes/ledger.css',
 };
 
+// posts/ 下的历史文章在所有站点内容重复，是 Google 判「重复网页」的直接原因。
+// 不在表里的站默认全部继承；列出的站只保留指定文章，其余从该站撤下。
+const keepSharedPosts = {
+  geo: ['get-cited-by-ai-engines'], // 唯一已被 Google 收录的一篇，保留以免产生 404
+};
+
 const site = process.argv[2];
 if (!Object.hasOwn(styles, site)) throw new Error(`Unknown site: ${site}`);
 const domain = site === 'home' ? 'goodbooks.cc' : `${site}.goodbooks.cc`;
 const output = resolve(`dist-${site}`);
 const oldDomain = 'geo.goodbooks.cc';
+const mainDomain = 'goodbooks.cc'; // 撤下的文章在主站仍有正式版本，链接与跳转都指向那里
 const contentDirectory = join('content', site);
+const sharedSlugs = readdirSync('posts').filter(name => name.endsWith('.html')).map(name => name.slice(0, -5));
+const keptShared = keepSharedPosts[site] ?? sharedSlugs;
+const removedShared = sharedSlugs.filter(slug => !keptShared.includes(slug));
 rmSync(output, { recursive: true, force: true });
 
 function escapeHtml(value) {
@@ -40,6 +50,7 @@ if (site === 'home') {
     if (existsSync(name)) cpSync(name, join(output, name));
   }
   for (const name of readdirSync('posts').filter(name => name.endsWith('.html'))) {
+    if (!keptShared.includes(name.slice(0, -5))) continue;
     cpSync(join('posts', name), join(output, 'posts', name));
   }
   const baseStyle = readFileSync('style.css', 'utf8');
@@ -53,15 +64,30 @@ index = index.replaceAll(`https://${indexOldDomain}/`, `https://${domain}/`);
 sitemap = sitemap.replaceAll(`https://${oldDomain}/`, `https://${domain}/`);
 sitemap = sitemap.replace(/(<loc>https:\/\/[^<]+\/posts\/[^<]+)\.html(<\/loc>)/g, '$1$2');
 
+if (removedShared.length) {
+  index = index.replace(/[ \t]*<a class="article-card"[\s\S]*?<\/a>\n?/g, block => {
+    const match = block.match(/href="posts\/([^"]+?)(?:\.html)?"/);
+    return match && removedShared.includes(match[1]) ? '' : block;
+  });
+  sitemap = sitemap.replace(/[ \t]*<url>[\s\S]*?<\/url>\n?/g, block => {
+    const match = block.match(/<loc>[^<]*\/posts\/([^<]+?)(?:\.html)?<\/loc>/);
+    return match && removedShared.includes(match[1]) ? '' : block;
+  });
+}
+
 for (const name of readdirSync(join(output, 'posts')).filter(name => name.endsWith('.html'))) {
   const path = join(output, 'posts', name);
-  const article = readFileSync(path, 'utf8')
+  let article = readFileSync(path, 'utf8')
     .replaceAll(`https://${oldDomain}/`, `https://${domain}/`)
     .replace(/<link rel="canonical" href="[^"]*">/, `<link rel="canonical" href="https://${domain}/posts/${name.slice(0, -5)}">`);
+  for (const slug of removedShared) {
+    article = article.replaceAll(`href="${slug}.html"`, `href="https://${mainDomain}/posts/${slug}"`);
+  }
   writeFileSync(path, article);
 }
 
-const template = readFileSync(join(output, 'posts', 'how-ai-engines-choose.html'), 'utf8');
+const template = readFileSync(join('posts', 'how-ai-engines-choose.html'), 'utf8')
+  .replaceAll(`https://${oldDomain}/`, `https://${domain}/`);
 const month = new Intl.DateTimeFormat('en-US', { month: 'long', timeZone: 'UTC' });
 const shortMonth = new Intl.DateTimeFormat('en-US', { month: 'short', timeZone: 'UTC' });
 
@@ -98,5 +124,8 @@ if (existsSync(contentDirectory)) {
 index = index.replace(/(href="posts\/[^"/]+)\.html(")/g, '$1$2');
 write('index.html', index);
 write('sitemap.xml', sitemap);
+if (removedShared.length && site !== 'home') {
+  write('_redirects', removedShared.map(slug => `/posts/${slug} https://${mainDomain}/posts/${slug} 301\n/posts/${slug}.html https://${mainDomain}/posts/${slug} 301`).join('\n') + '\n');
+}
 if (site !== 'home') write('robots.txt', `User-agent: *\nAllow: /\nSitemap: https://${domain}/sitemap.xml\n`);
 console.log(`Built ${domain} in ${output}`);
