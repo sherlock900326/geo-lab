@@ -17,6 +17,7 @@ const styles = {
 // 不在表里的站默认全部继承；列出的站只保留指定文章，其余从该站撤下。
 const keepSharedPosts = {
   geo: ['get-cited-by-ai-engines'], // 唯一已被 Google 收录的一篇，保留以免产生 404
+  atlas: [], blocks: [], fieldnotes: [], gallery: [], signal: [], ledger: [],
 };
 
 // goodbooks.cc 之外的独立域名在这里登记。未登记的站仍按 <站名>.goodbooks.cc 处理。
