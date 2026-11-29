@@ -19,9 +19,14 @@ const keepSharedPosts = {
   geo: ['get-cited-by-ai-engines'], // 唯一已被 Google 收录的一篇，保留以免产生 404
 };
 
+// goodbooks.cc 之外的独立域名在这里登记。未登记的站仍按 <站名>.goodbooks.cc 处理。
+const domains = {
+  home: 'goodbooks.cc',
+};
+
 const site = process.argv[2];
 if (!Object.hasOwn(styles, site)) throw new Error(`Unknown site: ${site}`);
-const domain = site === 'home' ? 'goodbooks.cc' : `${site}.goodbooks.cc`;
+const domain = domains[site] ?? `${site}.goodbooks.cc`;
 const output = resolve(`dist-${site}`);
 const oldDomain = 'geo.goodbooks.cc';
 const mainDomain = 'goodbooks.cc'; // 撤下的文章在主站仍有正式版本，链接与跳转都指向那里
