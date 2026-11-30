@@ -41,23 +41,23 @@ export function buildNetwork(root, secondary, outputDirectory) {
         } catch {}
       }
     }
-    if (site.id === 'blog') {
-      for (const f of readdirSync(join(repo, 'posts')).filter(n => n.endsWith('.html')).sort()) {
-        const m = readFileSync(join(repo, 'posts', f), 'utf8').match(/<title>([^<|]*)/);
+    const postsDir = join(repo, 'posts');
+    if (site.id === 'blog' && existsSync(postsDir)) {
+      for (const f of readdirSync(postsDir).filter(n => n.endsWith('.html')).sort()) {
+        const m = readFileSync(join(postsDir, f), 'utf8').match(/<title>([^<|]*)/);
         items.push({ slug: f.slice(0, -5), title: (m ? m[1] : f.slice(0, -5)).trim() });
       }
     }
-    if (!items.length) continue;
 
-    const links = items.map(i =>
-      `      <li><a href="https://${site.domain}/posts/${i.slug}">${esc(i.title)}</a></li>`).join('\n');
+    const list = items.length
+      ? `      <ul class="network-articles">\n${items.map(i =>
+          `        <li><a href="https://${site.domain}/posts/${i.slug}">${esc(i.title)}</a></li>`).join('\n')}\n      </ul>`
+      : '';
     sections.push(
 `    <section class="network-site">
       <h2><a href="https://${site.domain}/">${esc(site.name)}</a> <span class="network-domain">${site.domain}</span></h2>
       <p>${esc(site.note)}</p>
-      <ul class="network-articles">
-${links}
-      </ul>
+${list}
     </section>`);
   }
 
