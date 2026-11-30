@@ -322,3 +322,13 @@ footer {
     font-size: 1.9rem;
   }
 }
+
+/* 研究网络索引页 */
+.footer-network { margin-top: 10px; font-size: 13px; opacity: .85; }
+.network-wrap .network-site { margin: 32px 0 0; padding-top: 22px; border-top: 1px solid rgba(128,128,128,.22); }
+.network-wrap .network-site:first-of-type { border-top: none; }
+.network-wrap .network-site h2 { margin: 0 0 6px; font-size: 1.12rem; display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; }
+.network-wrap .network-domain { font-size: .78rem; font-weight: 400; opacity: .6; letter-spacing: .02em; }
+.network-wrap .network-site > p { margin: 0 0 12px; opacity: .82; }
+.network-wrap .network-articles { margin: 0 0 0 20px; padding: 0; }
+.network-wrap .network-articles li { margin-bottom: 6px; line-height: 1.5; }

@@ -119,7 +119,10 @@ if (existsSync(contentDirectory)) {
       .replace(/<link rel="canonical" href="[^"]*">/, `<link rel="canonical" href="${url}">`)
       .replace(/<div class="article-wrap">[\s\S]*?(?=<footer>)/, articleWrap);
     if (!page.includes(`<link rel="canonical" href="${url}">`)) throw new Error(`Template failed: ${site}`);
-    write(`posts/${slug}.html`, page);
+    const finalPage = site === 'home' && !page.includes('footer-network')
+      ? page.replace('</footer>', '  <p class="footer-network"><a href="/network">The Goodbooks Research Network</a> — every site, and what each one covers</p>\n</footer>')
+      : page;
+    write(`posts/${slug}.html`, finalPage);
 
     const card = `<a class="article-card" href="posts/${slug}">\n      <div class="article-date"><span class="month">${shortMonth.format(published)}</span><span class="year">${published.getUTCFullYear()}</span></div>\n      <div class="article-content"><span class="tag">${category}</span><h2>${title}</h2><p>${summary}</p><span class="read-more">Read more</span></div>\n    </a>\n\n    `;
     if (!index.includes(`href="posts/${slug}.html"`) && !index.includes(`href="posts/${slug}"`)) index = index.replace(/(<div class="article-list">\s*)/, `$1${card}`);
