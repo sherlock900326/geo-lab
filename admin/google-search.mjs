@@ -4,6 +4,9 @@ import { existsSync, readFileSync, readdirSync, renameSync, writeFileSync } from
 import { join } from 'node:path';
 
 const property = 'sc-domain:goodbooks.cc';
+
+// 每个站点归到哪个 Search Console 资源下。新注册的独立域名有自己的资源。
+const propertyFor = domain => domain.endsWith('goodbooks.cc') ? property : `sc-domain:${domain}`;
 const scope = 'https://www.googleapis.com/auth/webmasters';
 const articlePath = /^https:\/\/[^/]+\/posts\/([a-z0-9-]+)(?:\.html)?$/;
 
@@ -198,13 +201,13 @@ export function createGoogleSearch({ root, secondary, dataDirectory, sites, port
 
   async function submitSitemap(site) {
     const url = `https://${site.domain}/sitemap.xml`;
-    const endpoint = `https://www.googleapis.com/webmasters/v3/sites/${encodeURIComponent(property)}/sitemaps/${encodeURIComponent(url)}`;
+    const endpoint = `https://www.googleapis.com/webmasters/v3/sites/${encodeURIComponent(propertyFor(site.domain))}/sitemaps/${encodeURIComponent(url)}`;
     await googleRequest(endpoint, { method: 'PUT' });
   }
 
   async function readSitemap(site) {
     const url = `https://${site.domain}/sitemap.xml`;
-    const endpoint = `https://www.googleapis.com/webmasters/v3/sites/${encodeURIComponent(property)}/sitemaps/${encodeURIComponent(url)}`;
+    const endpoint = `https://www.googleapis.com/webmasters/v3/sites/${encodeURIComponent(propertyFor(site.domain))}/sitemaps/${encodeURIComponent(url)}`;
     const result = await googleRequest(endpoint);
     const errors = Number(result.errors ?? 0);
     const warnings = Number(result.warnings ?? 0);
@@ -220,7 +223,7 @@ export function createGoogleSearch({ root, secondary, dataDirectory, sites, port
   async function inspect(article) {
     const result = await googleRequest('https://searchconsole.googleapis.com/v1/urlInspection/index:inspect', {
       method: 'POST',
-      body: JSON.stringify({ inspectionUrl: article.url, siteUrl: property, languageCode: 'zh-CN' }),
+      body: JSON.stringify({ inspectionUrl: article.url, siteUrl: propertyFor(article.domain), languageCode: 'zh-CN' }),
     });
     const details = result.inspectionResult?.indexStatusResult;
     return {

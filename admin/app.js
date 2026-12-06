@@ -3,7 +3,8 @@ import { inferMetadata } from '/article-metadata.mjs';
 import { articleSlug } from '/article-slug.mjs';
 
 const $ = selector => document.querySelector(selector);
-const state = { sites: [], token: '', selectedSites: new Set(), variants: {}, currentSite: '', history: [], drafts: [], uploadName: '', fallbackSlug: '', google: null };
+const state = { sites: [], token: '', selectedSites: new Set(), variants: {}, currentSite: '', history: [], drafts: [], uploadName: '', fallbackSlug: '', google: null, googlePage: 1 };
+const googlePageSize = 20;
 const fields = ['title', 'description', 'summary', 'category', 'markdown'];
 const baseInputs = {
   title: $('#base-title'), description: $('#base-description'), summary: $('#base-summary'),
@@ -61,7 +62,10 @@ async function api(path, options = {}) {
   const headers = options.body ? { 'Content-Type': 'application/json', 'X-Admin-Token': state.token } : {};
   const response = await fetch(path, { ...options, headers });
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error || '请求失败');
+  if (!response.ok) {
+    if (response.status === 404 && path.startsWith('/api/google')) throw new Error('当前后台版本过旧，请关闭后台终端窗口，再从桌面重新启动');
+    throw new Error(result.error || '请求失败');
+  }
   return result;
 }
 
@@ -70,7 +74,7 @@ function view(name) {
   if (location.hash !== `#${name}`) history.replaceState(null, '', `#${name}`);
   document.querySelectorAll('.view').forEach(element => element.classList.toggle('active', element.id === `view-${name}`));
   document.querySelectorAll('.nav-item').forEach(element => element.classList.toggle('active', element.dataset.view === name));
-  $('#breadcrumb-current').textContent = ({ overview: '工作台', sites: '站点目录', compose: '新建发布', history: '发送记录', google: 'Google 收录' })[name];
+  $('#breadcrumb-current').textContent = ({ overview: '工作台', sites: '站点目录', compose: '新建发布', history: '发送记录', google: 'Google 收录状态' })[name];
   window.scrollTo({ top: 0, behavior: 'smooth' });
   if (name === 'history') refreshHistory();
   if (name === 'google') refreshGoogle();
@@ -80,35 +84,57 @@ function view(name) {
 function renderGoogle() {
   const data = state.google;
   if (!data) return;
-  $('#google-connection').textContent = data.connected ? '已连接 Google Search Console' : data.configured ? 'OAuth 已配置，等待连接 Google' : '未配置 OAuth 客户端';
+  $('#google-connection').textContent = data.connected ? '已连接 Google Search Console'
+    : data.tokenRevoked ? 'Google 授权已失效，请重新连接'
+    : data.configured ? 'OAuth 已配置，等待连接 Google' : '未配置 OAuth 客户端';
   $('#google-connect').hidden = data.connected;
+  $('#google-connect').disabled = !data.configured || (data.busy && !data.tokenRevoked);
   $('#google-submit').disabled = !data.connected || data.busy;
   $('#google-sitemaps').disabled = !data.connected || data.busy;
   $('#google-inspect').disabled = !data.connected || data.busy;
-  const submittedMaps = Object.values(data.submissions ?? {}).filter(item => item.status === 'submitted').length;
+  $('#google-retry').disabled = !data.connected || data.busy || !data.articles.some(article => article.status === 'error');
+  const submittedMaps = Object.values(data.submissions ?? {}).filter(item => item.status === 'submitted' || item.status === 'read' || item.status === 'pending' || (item.status === 'error' && Number(item.errors) === 0 && !item.error)).length;
   const job = data.job;
-  $('#google-job').textContent = job ? `${({ inspect: '收录检查', sitemaps: '地图读取检查', submit: '地图提交', publish: '发布后地图提交' })[job.kind]}：${job.done} / ${job.total}，错误 ${job.errors}${data.busy ? '，运行中' : '，已结束'}${job.error ? '；' + job.error : ''}` : '';
+  $('#google-job').textContent = job ? `${({ inspect: '索引状态查询', retry: '失败文章重试', sitemaps: '地图读取检查', submit: '地图提交', publish: '发布后地图提交' })[job.kind]}：${job.done} / ${job.total}，错误 ${job.errors}${data.busy ? '，运行中' : '，已结束'}${job.error ? '；' + job.error : ''}` : '';
   const sitemapBody = $('#google-sitemap-body'); sitemapBody.replaceChildren();
   for (const item of state.sites) {
     const detail = data.submissions?.[item.id];
     const row = create('tr');
-    const label = ({ submitted: '已提交，待读取', read: '已读取', pending: '读取中', error: '读取失败' })[detail?.status] ?? '未检查';
+    const sitemapStatus = detail?.status === 'error' && Number(detail.errors) === 0 && !detail.error ? 'pending' : detail?.status;
+    const label = ({ submitted: '已提交，待读取', read: '已读取', pending: '已提交，待读取', error: '读取失败' })[sitemapStatus] ?? '未检查';
     const link = create('td'); link.append(externalLink(`https://${item.domain}/sitemap.xml`, item.domain, 'google-url'));
-    row.append(link, create('td', '', label), create('td', '', detail?.lastDownloaded ? timeLabel(detail.lastDownloaded) : '—'), create('td', '', detail?.error ?? (detail?.errors ? `${detail.errors} 个错误` : '—')));
+    row.append(link, create('td', '', label), create('td', '', detail?.lastDownloaded ? timeLabel(detail.lastDownloaded) : '—'), create('td', '', detail?.error ?? (Number(detail?.errors) ? `${detail.errors} 个错误` : '—')));
     sitemapBody.append(row);
   }
   const site = $('#google-site').value;
   const status = $('#google-status').value;
-  const articles = data.articles.filter(item => (!site || item.site === site) && (!status || item.status === status));
+  const articles = data.articles.filter(item => (!site || item.site === site) && (!status || (item.verdict === 'NEUTRAL' ? 'not_indexed' : item.status) === status));
+  const pages = Math.max(1, Math.ceil(articles.length / googlePageSize));
+  state.googlePage = Math.min(Math.max(1, state.googlePage), pages);
+  const first = (state.googlePage - 1) * googlePageSize;
+  const visibleArticles = articles.slice(first, first + googlePageSize);
   const indexed = data.articles.filter(item => item.status === 'indexed').length;
   const unchecked = data.articles.filter(item => item.status === 'unchecked').length;
-  $('#google-count').textContent = `共 ${data.articles.length} 篇；已收录 ${indexed}，未检查 ${unchecked}；已提交地图 ${submittedMaps} / 15。当前显示 ${articles.length} 篇。`;
+  $('#google-count').textContent = `共 ${data.articles.length} 篇；已收录 ${indexed}，未检查 ${unchecked}；已提交地图 ${submittedMaps} / ${state.sites.length}。筛选结果 ${articles.length} 篇。`;
+  $('#google-pagination').hidden = articles.length <= googlePageSize;
+  $('#google-page-range').textContent = articles.length ? `显示第 ${first + 1}–${first + visibleArticles.length} 篇，共 ${articles.length} 篇` : '没有符合筛选条件的文章';
+  const pageSelect = $('#google-page');
+  if (pageSelect.options.length !== pages) {
+    pageSelect.replaceChildren();
+    for (let page = 1; page <= pages; page++) {
+      const option = create('option', '', String(page)); option.value = String(page); pageSelect.append(option);
+    }
+  }
+  pageSelect.value = String(state.googlePage);
+  $('#google-prev').disabled = state.googlePage === 1;
+  $('#google-next').disabled = state.googlePage === pages;
   const body = $('#google-body'); body.replaceChildren();
-  for (const article of articles) {
+  for (const article of visibleArticles) {
     const row = create('tr');
     const link = create('td');
     link.append(externalLink(article.url, article.url, 'google-url'));
-    const label = ({ indexed: '已收录', not_indexed: '未收录', unknown: '状态不明', unchecked: '未检查', error: '检查失败' })[article.status] ?? article.status;
+    const articleStatus = article.verdict === 'NEUTRAL' ? 'not_indexed' : article.status;
+    const label = ({ indexed: '已收录', not_indexed: '未收录', unknown: '状态不明', unchecked: '未检查', error: '检查失败' })[articleStatus] ?? articleStatus;
     const stateCell = create('td', '', label);
     if (article.coverage) stateCell.title = article.coverage;
     if (article.error) stateCell.title = article.error;
@@ -123,7 +149,14 @@ async function refreshGoogle() {
   try {
     state.google = await api('/api/google');
     renderGoogle();
-  } catch (error) { toast(error.message, true); }
+  } catch (error) {
+    $('#google-connection').textContent = error.message;
+    $('#google-connect').disabled = true;
+    $('#google-submit').disabled = true;
+    $('#google-sitemaps').disabled = true;
+    $('#google-inspect').disabled = true;
+    $('#google-retry').disabled = true;
+  }
 }
 
 async function startGoogleJob(kind) {
@@ -143,7 +176,97 @@ function externalLink(url, label, className = 'row-link') {
 
 function renderDirectory() {
   const shortcuts = $('#site-shortcuts');
+  async function renderSiteArticles(panel, site) {
+    panel.replaceChildren(create('p', 'expand-loading', '正在读取…'));
+    let lib;
+    try {
+      lib = (await api(`/api/library?site=${encodeURIComponent(site.id)}`)).library;
+    } catch (error) {
+      panel.replaceChildren(create('p', 'expand-error', '读取失败：' + error.message));
+      return;
+    }
+
+    panel.replaceChildren();
+    if (!lib.articles.length && !lib.legacy) {
+      panel.append(create('p', 'expand-empty', '这个站还没有文章。把写好的 txt 放进该站的「待发送」文件夹，这里就会出现。'));
+      return;
+    }
+
+    const inboxChecks = [];
+    const checks = [];
+    if (lib.inbox?.length) {
+      const box = create('div', 'expand-group inbox-group');
+      box.append(create('h4', '', `待发送文件夹 ${lib.inbox.length} 篇原稿`));
+      for (const item of lib.inbox) {
+        const row = create('label', 'expand-row');
+        const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: !item.error, value: item.file, disabled: !!item.error });
+        inboxChecks.push(cb);
+        const meta = create('div', 'expand-meta');
+        meta.append(create('strong', '', item.title));
+        meta.append(create('span', '', item.error ? '⚠️ ' + item.error : `${item.words} 词 · 将发布为 /posts/${item.slug}`));
+        row.append(cb, meta);
+        box.append(row);
+      }
+      panel.append(box);
+    }
+
+    const pending = lib.articles.filter(a => a.state === 'pending');
+    const published = lib.articles.filter(a => a.state !== 'pending');
+
+    if (pending.length) {
+      const box = create('div', 'expand-group');
+      box.append(create('h4', '', `已转换待推送 ${pending.length} 篇`));
+      for (const article of pending) {
+        const row = create('label', 'expand-row');
+        const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: true, value: article.slug });
+        checks.push(cb);
+        const meta = create('div', 'expand-meta');
+        meta.append(create('strong', '', article.title), create('span', '', `${article.category || '未分类'} · ${article.words} 词 · ${article.slug}`));
+        row.append(cb, meta);
+        box.append(row);
+      }
+    }
+    if (pending.length || inboxChecks.length) {
+      const box = create('div', 'expand-group');
+      const send = create('button', 'button button-primary', `发布选中文章到 ${site.domain}`);
+      const note = create('p', 'expand-note', '');
+      send.addEventListener('click', async () => {
+        const slugs = checks.filter(c => c.checked).map(c => c.value);
+        const inboxFiles = inboxChecks.filter(c => c.checked && !c.disabled).map(c => c.value);
+        if (!slugs.length && !inboxFiles.length) { note.textContent = '请先勾选要发布的文章。'; return; }
+        send.disabled = true; note.textContent = '正在提交并推送…';
+        try {
+          await api('/api/library/publish', { method: 'POST', body: JSON.stringify({ site: site.id, slugs, inboxFiles }) });
+          note.textContent = `已推送 ${slugs.length + inboxFiles.length} 篇，Cloudflare 开始部署（通常 1–2 分钟）。原稿已移入「已发送」。`;
+          state.libraries = (await api('/api/library')).libraries;
+          renderSiteArticles(panel, site);
+        } catch (error) {
+          note.textContent = '发布失败：' + error.message;
+          send.disabled = false;
+        }
+      });
+      box.append(send, note);
+      panel.append(box);
+    }
+
+    if (published.length) {
+      const box = create('div', 'expand-group');
+      box.append(create('h4', '', `已发布 ${published.length} 篇`));
+      for (const article of published) {
+        const row = create('div', 'expand-row published');
+        const meta = create('div', 'expand-meta');
+        meta.append(externalLink(article.url, article.title + ' ↗', ''), create('span', '', `${article.category || '未分类'} · ${article.date}`));
+        row.append(meta);
+        box.append(row);
+      }
+      panel.append(box);
+    }
+
+    if (lib.legacy) panel.append(create('p', 'expand-note', `另有 ${lib.legacy} 篇历史文章直接存放在仓库 posts/ 目录，不在此处管理。`));
+  }
+
   const directory = $('#site-directory');
+  const libraryOf = id => (state.libraries ?? []).find(item => item.site === id);
   shortcuts.replaceChildren(); directory.replaceChildren();
   $('#directory-count').textContent = state.sites.length;
   for (const site of state.sites) {
@@ -160,7 +283,28 @@ function renderDirectory() {
     if (latest) {
       article.append(create('span', '', '最近发送文章'), externalLink(latest.url, latest.title + ' ↗', 'directory-article-link'));
     } else article.append(create('span', '', '暂无本站发送记录'));
-    card.append(article, externalLink(url, '访问网站 ↗', 'directory-open'));
+    const lib = libraryOf(site.id);
+    if (lib) {
+      const stat = create('div', 'directory-stock');
+      const own = lib.published + lib.legacy;
+      // 待发布 = 「待发送」文件夹里的原稿 + 已转换但未推送的
+      const waiting = (lib.inboxCount ?? 0) + lib.pending;
+      stat.append(create('span', '', `本站文章 ${own}`));
+      if (waiting > 0) stat.append(create('strong', 'stock-pending', `待发布 ${waiting}`));
+      else stat.append(create('span', 'stock-clear', '无待发布'));
+      card.append(stat);
+
+      const toggle = create('button', 'button button-outline directory-toggle', waiting > 0 ? `展开 · 发布 ${waiting} 篇` : '展开文章列表');
+      const panel = create('div', 'directory-expand');
+      panel.hidden = true;
+      toggle.addEventListener('click', () => {
+        panel.hidden = !panel.hidden;
+        toggle.textContent = panel.hidden ? (waiting > 0 ? `展开 · 发布 ${waiting} 篇` : '展开文章列表') : '收起';
+        if (!panel.hidden) renderSiteArticles(panel, site);
+      });
+      card.append(toggle, panel);
+    }
+    card.append(externalLink(url, '访问网站 ↗', 'directory-open'));
     directory.append(card);
 
     const shortcut = create('div', 'site-shortcut');
@@ -309,7 +453,8 @@ function renderDrafts() {
 
 async function refreshOverview() {
   try {
-    const [history, drafts] = await Promise.all([api('/api/history'), api('/api/drafts')]);
+    const [history, drafts, library] = await Promise.all([api('/api/history'), api('/api/drafts'), api('/api/library').catch(() => ({ libraries: [] }))]);
+    state.libraries = library.libraries;
     state.history = history.records; state.drafts = drafts.drafts;
     $('#stat-sites').textContent = state.sites.length;
     $('#stat-sent').textContent = state.history.filter(record => record.status === 'submitted').length;
@@ -440,12 +585,16 @@ function bindEvents() {
   $('#confirm-modal').addEventListener('click', event => { if (event.target.id === 'confirm-modal') $('#confirm-modal').hidden = true; });
   for (const id of ['#filter-site', '#filter-from', '#filter-to', '#filter-status']) $(id).addEventListener('change', refreshHistory);
   $('#reset-filters').addEventListener('click', () => { for (const id of ['#filter-site', '#filter-from', '#filter-to', '#filter-status']) $(id).value = ''; refreshHistory(); });
-  $('#google-site').addEventListener('change', renderGoogle);
-  $('#google-status').addEventListener('change', renderGoogle);
+  $('#google-site').addEventListener('change', () => { state.googlePage = 1; renderGoogle(); });
+  $('#google-status').addEventListener('change', () => { state.googlePage = 1; renderGoogle(); });
+  $('#google-prev').addEventListener('click', () => { state.googlePage--; renderGoogle(); });
+  $('#google-next').addEventListener('click', () => { state.googlePage++; renderGoogle(); });
+  $('#google-page').addEventListener('change', event => { state.googlePage = Number(event.target.value); renderGoogle(); });
   $('#google-refresh').addEventListener('click', refreshGoogle);
   $('#google-submit').addEventListener('click', () => startGoogleJob('submit'));
   $('#google-sitemaps').addEventListener('click', () => startGoogleJob('sitemaps'));
   $('#google-inspect').addEventListener('click', () => startGoogleJob('inspect'));
+  $('#google-retry').addEventListener('click', () => startGoogleJob('retry'));
   $('#google-connect').addEventListener('click', async () => {
     try {
       const { url } = await api('/api/google/connect', { method: 'POST', body: '{}' });

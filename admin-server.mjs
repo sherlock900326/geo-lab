@@ -7,6 +7,23 @@ import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { renderMarkdown } from './admin/markdown.mjs';
 import { createGoogleSearch } from './admin/google-search.mjs';
+import { detectProxy, proxyActive } from './admin/proxy.mjs';
+
+// Google API 在本机需要走代理，而代理只能在进程启动时启用。
+// 探到代理但未以 --use-env-proxy 启动时，带上参数重启一次。
+const proxyUrl = await detectProxy();
+if (proxyUrl && !proxyActive()) {
+  const { spawn } = await import('node:child_process');
+  const child = spawn(process.execPath, ['--use-env-proxy', ...process.argv.slice(1)], {
+    stdio: 'inherit',
+    env: { ...process.env, HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl },
+  });
+  child.on('exit', code => process.exit(code ?? 0));
+  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => child.kill(signal));
+  await new Promise(() => {}); // 父进程到此为止，服务由子进程提供
+}
+console.log(proxyUrl ? `已启用代理 ${proxyUrl}` : '未探测到本地代理，Google API 可能无法连接');
+import { allLibraries, siteLibrary, publishPending } from './admin/site-library.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const dataDirectory = join(root, 'admin-data');
@@ -23,9 +40,11 @@ const sites = [
   ['archive', 'archive.goodbooks.cc', '档案'], ['folio', 'folio.goodbooks.cc', '专辑'],
   ['studio', 'studio.goodbooks.cc', '工作室'], ['type', 'type.goodbooks.cc', '排版'],
   ['terminal', 'terminal.goodbooks.cc', '终端'],
+  ['aivisibility', 'aivisibilitydd.xyz', '独立站'],
 ].map(([id, domain, label]) => ({ id, domain, label }));
 const secondary = process.env.GOODBOOKS_SECONDARY_DIR ?? join(root, '..', existsSync(join(root, '..', 'zengfanblog')) ? 'zengfanblog' : 'goodbooks-secondary-work');
 const googleSearch = createGoogleSearch({ root, secondary, dataDirectory, sites, port });
+googleSearch.verifyToken(); // 不阻塞启动，结果反映到连接状态上
 const siteIds = new Set(sites.map(site => site.id));
 const staticFiles = new Map([
   ['/', ['admin/index.html', 'text/html; charset=utf-8']],
@@ -188,6 +207,35 @@ const server = createServer(async (request, response) => {
       response.setHeader('Content-Disposition', 'attachment; filename="goodbooks-google-articles.csv"');
       return respond(response, 200, '\ufeff' + csv, 'text/csv; charset=utf-8');
     }
+    if (request.method === 'POST' && url.pathname === '/api/library/publish') {
+      if (request.headers['x-admin-token'] !== token || request.headers.origin !== `http://127.0.0.1:${port}`) return respond(response, 403, { error: '无效的本机请求' });
+      const body = await readJson(request);
+      const entry = sites.find(item => item.id === body?.site);
+      if (!entry) return respond(response, 400, { error: '未知站点' });
+      const slugs = Array.isArray(body.slugs) ? body.slugs.filter(x => typeof x === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(x)) : [];
+      const wantInbox = Array.isArray(body.inboxFiles) && body.inboxFiles.length;
+      if (!slugs.length && !wantInbox) return respond(response, 400, { error: '未选择文章' });
+      if (publishing) return respond(response, 409, { error: '另一项发送正在进行，请稍后再试' });
+      publishing = true;
+      try {
+        const inboxFiles = Array.isArray(body.inboxFiles) ? body.inboxFiles.filter(x => typeof x === 'string' && x.endsWith('.txt') && !x.includes('/')) : [];
+        const result = publishPending(entry.id, slugs, root, secondary, inboxFiles);
+        return respond(response, 200, { result, library: siteLibrary(entry.id, entry.domain, root, secondary) });
+      } catch (error) {
+        return respond(response, 500, { error: error.message.slice(-500) });
+      } finally {
+        publishing = false;
+      }
+    }
+    if (request.method === 'GET' && url.pathname === '/api/library') {
+      const site = url.searchParams.get('site');
+      if (site) {
+        const entry = sites.find(item => item.id === site);
+        if (!entry) return respond(response, 404, { error: '未知站点' });
+        return respond(response, 200, { library: siteLibrary(entry.id, entry.domain, root, secondary) });
+      }
+      return respond(response, 200, { libraries: allLibraries(sites, root, secondary) });
+    }
     if (request.method === 'GET' && url.pathname === '/api/history') {
       const records = readHistory().filter(record =>
         (!url.searchParams.get('site') || record.site === url.searchParams.get('site')) &&
@@ -241,6 +289,7 @@ const server = createServer(async (request, response) => {
       if (request.method === 'POST' && url.pathname === '/api/google/submit') return respond(response, 202, { job: googleSearch.start('submit', body.sites) });
       if (request.method === 'POST' && url.pathname === '/api/google/sitemaps') return respond(response, 202, { job: googleSearch.start('sitemaps', body.sites) });
       if (request.method === 'POST' && url.pathname === '/api/google/inspect') return respond(response, 202, { job: googleSearch.start('inspect', body.sites) });
+      if (request.method === 'POST' && url.pathname === '/api/google/retry') return respond(response, 202, { job: googleSearch.start('retry', body.sites) });
     }
     respond(response, 404, { error: '页面不存在' });
   } catch (error) {
