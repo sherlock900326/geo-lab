@@ -25,7 +25,7 @@ const keepSharedPosts = {
 // goodbooks.cc 之外的独立域名在这里登记。未登记的站仍按 <站名>.goodbooks.cc 处理。
 const domains = {
   home: 'goodbooks.cc',
-  aivisibility: 'aivisibility.icu',
+  aivisibility: 'aivisibilitydd.xyz',
 };
 
 const site = process.argv[2];
