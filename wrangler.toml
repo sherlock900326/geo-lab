@@ -1,5 +1,2 @@
 name = "aivisibility"
 pages_build_output_dir = "dist-aivisibility"
-
-[build]
-command = "node build-site.mjs aivisibility"
