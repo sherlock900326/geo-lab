@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 
 const styles = {
   geo: null,
+  aivisibility: 'themes/fieldnotes.css',
   home: 'themes/home.css',
   atlas: 'atlas.css',
   blocks: 'themes/blocks.css',
@@ -18,11 +19,13 @@ const styles = {
 const keepSharedPosts = {
   geo: ['get-cited-by-ai-engines'], // 唯一已被 Google 收录的一篇，保留以免产生 404
   atlas: [], blocks: [], fieldnotes: [], gallery: [], signal: [], ledger: [],
+  aivisibility: [],
 };
 
 // goodbooks.cc 之外的独立域名在这里登记。未登记的站仍按 <站名>.goodbooks.cc 处理。
 const domains = {
   home: 'goodbooks.cc',
+  aivisibility: 'aivisibility.is-a.dev',
 };
 
 const site = process.argv[2];

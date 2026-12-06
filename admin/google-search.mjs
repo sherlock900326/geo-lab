@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -16,32 +17,39 @@ function parseLocations(xml) {
   return [...xml.matchAll(/<loc>\s*(https:\/\/[^<]+)\s*<\/loc>/g)].map(match => match[1]);
 }
 
+// 已推送到 origin/main 的文件名；取不到远端信息时返回 null
+function pushedNames(repo, prefix, extension) {
+  try {
+    const out = execFileSync('git', ['ls-tree', '-r', '--name-only', 'origin/main', prefix],
+      { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    return out.split('\n').filter(name => name.endsWith(extension)).map(name => name.split('/').pop());
+  } catch {
+    return null;
+  }
+}
+
+// 只统计真正发布上线的文章：已推送到远端的才算，本地未推送的草稿不计入。
 export function articleInventory(root, secondary, sites) {
   const articles = [];
   for (const site of sites) {
     const repo = ['blog', 'journal', 'archive', 'folio', 'studio', 'type', 'terminal'].includes(site.id) ? secondary : root;
     const urls = new Set();
-    const sitemap = join(repo, 'sitemap.xml');
-    if (existsSync(sitemap)) {
-      for (const url of parseLocations(readFileSync(sitemap, 'utf8'))) {
-        if (articlePath.test(url)) {
-          const pathname = new URL(url).pathname.replace(/\.html$/, '');
-          urls.add(`https://${site.domain}${pathname}`);
-        }
-      }
+
+    const pushedContent = pushedNames(repo, `content/${site.id}/`, '.json');
+    const contentNames = pushedContent ?? (existsSync(join(repo, 'content', site.id))
+      ? readdirSync(join(repo, 'content', site.id)).filter(name => name.endsWith('.json'))
+      : []);
+    for (const name of contentNames) urls.add(`https://${site.domain}/posts/${name.slice(0, -5)}`);
+
+    // home 和 blog 另有一批直接放在 posts/ 的历史文章，它们不经 content/ 管理
+    if (site.id === 'home' || site.id === 'blog') {
+      const pushedPosts = pushedNames(repo, 'posts/', '.html');
+      const postNames = pushedPosts ?? (existsSync(join(repo, 'posts'))
+        ? readdirSync(join(repo, 'posts')).filter(name => name.endsWith('.html'))
+        : []);
+      for (const name of postNames) urls.add(`https://${site.domain}/posts/${name.slice(0, -5)}`);
     }
-    const folder = join(repo, 'content', site.id);
-    if (existsSync(folder)) {
-      for (const name of readdirSync(folder).filter(name => name.endsWith('.json'))) {
-        urls.add(`https://${site.domain}/posts/${name.slice(0, -5)}`);
-      }
-    }
-    if (site.id === 'home') {
-      const posts = join(repo, 'posts');
-      for (const name of readdirSync(posts).filter(name => name.endsWith('.html'))) {
-        urls.add(`https://${site.domain}/posts/${name.slice(0, -5)}`);
-      }
-    }
+
     for (const url of urls) articles.push({ site: site.id, domain: site.domain, url });
   }
   return articles;
@@ -78,7 +86,28 @@ export function createGoogleSearch({ root, secondary, dataDirectory, sites, port
     token = null;
     saveJson(tokenPath, null);
   }
-  const connection = () => ({ configured: !!client(), connected: !!token?.refresh_token, busy: !!job, job: job ?? lastJob, submissions });
+  // token 文件存在不等于授权有效：refresh_token 可能已被 Google 吊销。
+  // 刷新失败时清掉它，否则界面会一直显示「已连接」并隐藏重新授权的按钮。
+  // 启动时静默验证一次授权，让界面一开始就反映真实状态而不是文件是否存在
+  async function verifyToken() {
+    if (!token?.refresh_token) return;
+    try { await accessToken(); } catch { /* 失败已由 accessToken 置位 tokenRevoked */ }
+  }
+
+  const connection = () => ({ configured: !!client(), connected: !!token?.refresh_token && !tokenRevoked, busy: !!job, job: job ?? lastJob, submissions, tokenRevoked });
+
+  async function googleFetch(url, options) {
+    let failure;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await fetch(url, options);
+      } catch (error) {
+        failure = error;
+        if (attempt < 2) await new Promise(resolve => setTimeout(resolve, (attempt + 1) * 2000));
+      }
+    }
+    throw new Error('后台无法连接 Google API。请确认网络或代理已开启，然后重新连接 Google。', { cause: failure });
+  }
 
   async function responseJson(response) {
     if (response.ok) return response.status === 204 ? {} : response.json();
@@ -86,11 +115,13 @@ export function createGoogleSearch({ root, secondary, dataDirectory, sites, port
     throw new Error(`Google API ${response.status}: ${body.slice(0, 500)}`);
   }
 
+  let tokenRevoked = false;
+
   async function accessToken() {
     if (!token?.refresh_token) throw new Error('请先连接 Google Search Console');
     if (token.access_token && token.expires_at > Date.now() + 60_000) return token.access_token;
     const config = client();
-    const response = await fetch('https://oauth2.googleapis.com/token', {
+    const response = await googleFetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
@@ -98,14 +129,22 @@ export function createGoogleSearch({ root, secondary, dataDirectory, sites, port
         refresh_token: token.refresh_token, grant_type: 'refresh_token',
       }),
     });
-    const refreshed = await responseJson(response);
+    if (!response.ok) {
+      const body = await response.text();
+      if (body.includes('invalid_grant')) {
+        tokenRevoked = true;
+        throw new Error('Google 授权已失效，请重新点击「连接 Google」授权。');
+      }
+      throw new Error(`Google API ${response.status}: ${body.slice(0, 500)}`);
+    }
+    const refreshed = await response.json();
     token = { ...token, access_token: refreshed.access_token, expires_at: Date.now() + refreshed.expires_in * 1000 };
     saveJson(tokenPath, token);
     return token.access_token;
   }
 
   async function googleRequest(url, options = {}) {
-    const response = await fetch(url, {
+    const response = await googleFetch(url, {
       ...options,
       headers: { Authorization: `Bearer ${await accessToken()}`, ...(options.body ? { 'Content-Type': 'application/json' } : {}) },
     });
@@ -133,7 +172,7 @@ export function createGoogleSearch({ root, secondary, dataDirectory, sites, port
     if (query.get('error')) throw new Error(`Google 授权失败：${query.get('error')}`);
     if (!query.get('code')) throw new Error('Google 未返回授权码');
     const config = client();
-    const response = await fetch('https://oauth2.googleapis.com/token', {
+    const response = await googleFetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
@@ -144,7 +183,8 @@ export function createGoogleSearch({ root, secondary, dataDirectory, sites, port
     });
     const granted = await responseJson(response);
     if (!granted.refresh_token) throw new Error('Google 未返回长期授权，请重新授权');
-    const sitesResponse = await fetch('https://www.googleapis.com/webmasters/v3/sites', {
+    tokenRevoked = false;
+    const sitesResponse = await googleFetch('https://www.googleapis.com/webmasters/v3/sites', {
       headers: { Authorization: `Bearer ${granted.access_token}` },
     });
     const available = await responseJson(sitesResponse);
@@ -166,10 +206,12 @@ export function createGoogleSearch({ root, secondary, dataDirectory, sites, port
     const url = `https://${site.domain}/sitemap.xml`;
     const endpoint = `https://www.googleapis.com/webmasters/v3/sites/${encodeURIComponent(property)}/sitemaps/${encodeURIComponent(url)}`;
     const result = await googleRequest(endpoint);
+    const errors = Number(result.errors ?? 0);
+    const warnings = Number(result.warnings ?? 0);
     return {
-      status: result.errors ? 'error' : result.lastDownloaded ? 'read' : 'pending',
-      errors: result.errors ?? 0,
-      warnings: result.warnings ?? 0,
+      status: errors ? 'error' : result.lastDownloaded ? 'read' : 'pending',
+      errors,
+      warnings,
       lastDownloaded: result.lastDownloaded ?? null,
       checkedAt: new Date().toISOString(),
     };
@@ -182,7 +224,7 @@ export function createGoogleSearch({ root, secondary, dataDirectory, sites, port
     });
     const details = result.inspectionResult?.indexStatusResult;
     return {
-      status: details?.verdict === 'PASS' ? 'indexed' : details?.verdict === 'FAIL' ? 'not_indexed' : 'unknown',
+      status: details?.verdict === 'PASS' ? 'indexed' : ['FAIL', 'NEUTRAL'].includes(details?.verdict) ? 'not_indexed' : 'unknown',
       verdict: details?.verdict ?? 'UNKNOWN',
       coverage: details?.coverageState ?? '',
       lastCrawl: details?.lastCrawlTime ?? null,
@@ -190,14 +232,14 @@ export function createGoogleSearch({ root, secondary, dataDirectory, sites, port
     };
   }
 
-  function start(kind, selectedSites = sites.map(site => site.id), slug = '') {
+  function start(kind, selectedSites = sites.map(site => site.id), slug = '', inspectAfterMaps = false) {
     if (job) throw new Error('Google 收录任务正在运行');
     if (!token?.refresh_token) throw new Error('请先连接 Google Search Console');
     if (!Array.isArray(selectedSites) || selectedSites.some(site => !sites.some(item => item.id === site))) throw new Error('站点列表无效');
     const chosen = sites.filter(site => selectedSites.includes(site.id));
-    const articles = inventory().filter(article => selectedSites.includes(article.site) && (!slug || article.url.endsWith(`/posts/${slug}`)));
+    const articles = inventory().filter(article => selectedSites.includes(article.site) && (!slug || article.url.endsWith(`/posts/${slug}`)) && (kind !== 'retry' || statuses[article.url]?.status === 'error'));
     if (kind === 'publish' && (!slug || articles.length !== chosen.length)) throw new Error('新文章网址清单不完整');
-    const items = kind === 'inspect' ? articles : chosen;
+    const items = kind === 'inspect' || kind === 'retry' ? articles : chosen;
     job = { kind, done: 0, total: items.length, errors: 0, startedAt: new Date().toISOString() };
     const current = job;
     (async () => {
@@ -208,7 +250,7 @@ export function createGoogleSearch({ root, secondary, dataDirectory, sites, port
             if (kind === 'sitemaps') {
               submissions[item.id] = await readSitemap(item);
               saveJson(submissionPath, submissions);
-            } else if (kind !== 'inspect') {
+            } else if (kind !== 'inspect' && kind !== 'retry') {
               if (kind === 'publish') {
                 const expected = `https://${item.domain}/posts/${slug}`;
                 let deployed = false;
@@ -232,7 +274,7 @@ export function createGoogleSearch({ root, secondary, dataDirectory, sites, port
             succeeded = true;
           } catch (error) {
             current.errors++;
-            if (kind === 'inspect') {
+            if (kind === 'inspect' || kind === 'retry') {
               statuses[item.url] = { status: 'error', error: error.message, checkedAt: new Date().toISOString() };
               saveJson(statusPath, statuses);
             } else {
@@ -251,7 +293,11 @@ export function createGoogleSearch({ root, secondary, dataDirectory, sites, port
             }
           }
           current.done++;
-          if (kind === 'inspect') await new Promise(resolve => setTimeout(resolve, 1200));
+          if (tokenRevoked) {
+            current.error = 'Google 授权已失效，任务已停止。请重新连接 Google 后再试。';
+            break;
+          }
+          if (kind === 'inspect' || kind === 'retry') await new Promise(resolve => setTimeout(resolve, 1200));
           if (kind === 'publish' && succeeded) {
             queuedPublishes[0].completed ??= [];
             queuedPublishes[0].completed.push(item.id);
@@ -271,8 +317,8 @@ export function createGoogleSearch({ root, secondary, dataDirectory, sites, port
           saveJson(queuePath, queuedPublishes);
         }
         if (kind === 'publish' && !current.error) setTimeout(() => { if (!job) try { start('inspect', selectedSites, slug); } catch {} }, 1000);
-        if (kind === 'submit') setTimeout(() => { if (!job) try { start('sitemaps'); } catch {} }, 1000);
-        if (kind === 'sitemaps') setTimeout(() => { if (!job) try { start('inspect'); } catch {} }, 1000);
+        if (kind === 'submit') setTimeout(() => { if (!job) try { start('sitemaps', selectedSites, '', true); } catch {} }, 1000);
+        if (kind === 'sitemaps' && inspectAfterMaps) setTimeout(() => { if (!job) try { start('inspect', selectedSites); } catch {} }, 1000);
       }
     })();
     return current;
@@ -292,12 +338,12 @@ export function createGoogleSearch({ root, secondary, dataDirectory, sites, port
     catch (error) { lastJob = { kind: 'publish', error: error.message, finishedAt: new Date().toISOString() }; }
   }
 
-  if (token?.refresh_token) setTimeout(() => { if (!job) try { start('inspect'); } catch {} }, 30_000);
+  if (token?.refresh_token) setTimeout(() => { if (!job) try { start('retry'); } catch {} }, 30_000);
   setInterval(() => { if (token?.refresh_token && !job) try { start('inspect'); } catch {} }, 24 * 60 * 60 * 1000);
   setInterval(processQueue, 15_000);
 
   return {
-    authUrl, callback, connection, configure, start, afterPublish,
+    authUrl, callback, connection, configure, start, afterPublish, verifyToken,
     articles: () => inventory().map(article => ({ ...article, ...(statuses[article.url] ?? { status: 'unchecked' }) })),
   };
 }
